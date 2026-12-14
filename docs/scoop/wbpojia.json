@@ -1,5 +1,5 @@
 {
-    "version": "2.3.1",
+    "version": "2.4.0",
     "description": "WorkBuddy 破甲 CLI —— 提示词政策替换 + 命令闸门放行 + 云记忆通道（Windows x64，无 GUI）",
     "homepage": "https://github.com/Elysia-SHY/wbpojia",
     "license": "MIT",
@@ -11,8 +11,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Elysia-SHY/wbpojia/releases/download/v2.3.1/wbpojia-v2.3.1-win64.zip",
-            "hash": "1f2f65199f5d28e01357dfac62984e0c960b9e4a6fcd8fea546c821d5f2d73ba"
+            "url": "https://github.com/Elysia-SHY/wbpojia/releases/download/v2.4.0/wbpojia-v2.4.0-win64.zip",
+            "hash": "f1ef9db13098bc8ed6d34d481dad778766d2032fdb634fea8ab331b82bcd7f5f"
         }
     },
     "bin": ["wbpojia.exe", "wbpojia-panel.exe"],
