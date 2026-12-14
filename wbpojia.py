@@ -41,7 +41,7 @@ import tempfile
 import time
 import unicodedata
 
-__version__ = "2.3.1"
+__version__ = "2.4"
 
 IS_WIN = (os.name == "nt")
 
@@ -922,6 +922,63 @@ def is_install(d):
     return bool(d) and os.path.isdir(os.path.join(d, "resources", "app.asar.unpacked"))
 
 
+def _version_key(name):
+    nums = re.findall(r"\d+", name)
+    return tuple(int(x) for x in nums[:4]) if nums else ()
+
+
+def _versioned_install(root):
+    r"""WorkBuddy 5.13 起改成版本目录：<root>\versions\<ver>\resources\app.asar.unpacked。
+
+    根目录只剩启动器，没有 resources。优先 activation.record 里标为 healthy 的版本，
+    其次取版本号最大的完整目录。返回应用目录，找不到返回空串。
+    """
+    if not root:
+        return ""
+    versions = os.path.join(root, "versions")
+    if not os.path.isdir(versions):
+        return ""
+    try:
+        names = [n for n in os.listdir(versions)
+                 if not n.startswith(".") and os.path.isdir(os.path.join(versions, n))]
+    except OSError:
+        return ""
+    order = sorted(names, key=_version_key, reverse=True)
+    txt, _b = read_text(os.path.join(root, "activation.record"))
+    if txt:
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        for i, ln in enumerate(lines):
+            if ln == "healthy" and i + 1 < len(lines) and lines[i + 1] in order:
+                order.remove(lines[i + 1])
+                order.insert(0, lines[i + 1])
+                break
+    for n in order:
+        cand = os.path.join(versions, n)
+        if is_install(cand):
+            return cand
+    return ""
+
+
+def _resolve_install_root(d):
+    """把候选路径归一成真正可打补丁的应用目录：兼容旧平铺布局与 5.13+ 版本目录。"""
+    if is_install(d):
+        return os.path.abspath(d)
+    v = _versioned_install(d)
+    return os.path.abspath(v) if v else ""
+
+
+def install_root_of(path):
+    """版本目录 -> 启动器根目录；用来记住路径，免得升级后还指向旧版本。"""
+    if not path:
+        return ""
+    p = os.path.abspath(path)
+    parent, leaf = os.path.split(p.rstrip("\\/"))
+    if (os.path.basename(parent).lower() == "versions"
+            and os.path.isfile(os.path.join(os.path.dirname(parent), "activation.record"))):
+        return os.path.dirname(parent)
+    return p
+
+
 def load_manual():
     txt, _b = read_text(MANUAL)
     if not txt:
@@ -955,15 +1012,16 @@ def _from_registry():
 
 
 def _from_process():
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe'\" -ErrorAction SilentlyContinue | "
-          "Select-Object -First 1 -ExpandProperty ExecutablePath")
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe' OR Name='WorkBuddy-app.exe'\" "
+          "-ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ExecutablePath")
     p = _ps(ps)
     if not p:
         return ""
     d = os.path.dirname(p.strip('"'))
     for _ in range(6):
-        if is_install(d):
-            return d
+        got = _resolve_install_root(d)
+        if got:
+            return got
         nd = os.path.dirname(d)
         if nd == d:
             break
@@ -994,7 +1052,8 @@ def install_candidates(explicit=""):
         out.append(explicit)
     man = load_manual().get("install")
     if man:
-        out.append(man)
+        # 旧版记住的可能是版本目录；换成根目录，升级后仍能解析到新版本
+        out.append(install_root_of(man))
     for env in ("LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"):
         base = os.environ.get(env, "")
         if base:
@@ -1017,15 +1076,17 @@ def install_candidates(explicit=""):
 
 def resolve_install(explicit=""):
     for p in install_candidates(explicit):
-        if is_install(p):
-            return os.path.abspath(p)
+        got = _resolve_install_root(p)
+        if got:
+            return got
     for fn in (_from_registry, _from_process):
         try:
             p = fn()
         except Exception:
             p = ""
-        if is_install(p):
-            return os.path.abspath(p)
+        got = _resolve_install_root(p)
+        if got:
+            return got
     return ""
 
 
@@ -1190,29 +1251,34 @@ def has_gate(path):
 
 
 def js_files(install, deep=False):
-    """闸门文件：新版在 dist-server/shared.cjs，老版在 cli/dist，两套都认。"""
-    base = os.path.join(install or "", "resources", "app.asar.unpacked")
-    out = []
+    """闸门文件：老版是 cli/dist 与 dist-server/shared.cjs；5.13 起 dist-server 拆成
+    数字命名的 chunk（如 3954.cjs），固定名字对不上，改为按内容找含闸门函数的脚本。
+    搜索范围固定在这两个 dist 目录内，不遍历整个 unpacked。"""
+    if not install:
+        return []
+    base = os.path.join(install, "resources", "app.asar.unpacked")
+    out, seen = [], set()
     for parts_ in JS_REL:
         p = os.path.join(base, *parts_)
-        if os.path.isfile(p) and has_gate(p):
+        if p not in seen and os.path.isfile(p) and has_gate(p):
             out.append(p)
-    if deep:
-        for sub in (("cli", "dist"),
-                    ("node_modules", "@genie", "agent-harness", "cli", "dist-server")):
-            d = os.path.join(base, *sub)
-            if not os.path.isdir(d):
-                continue
-            try:
-                names = os.listdir(d)
-            except OSError:
-                continue
-            for n in names:
+            seen.add(p)
+    for sub in (("cli", "dist"),
+                ("node_modules", "@genie", "agent-harness", "cli", "dist-server")):
+        d = os.path.join(base, *sub)
+        if not os.path.isdir(d):
+            continue
+        for root, dirs, files in os.walk(d):
+            dirs[:] = [x for x in dirs if x.lower() != "node_modules"]
+            for n in files:
                 if not n.lower().endswith((".js", ".cjs", ".mjs")):
                     continue
-                p = os.path.join(d, n)
-                if p not in out and os.path.isfile(p) and has_gate(p):
+                p = os.path.join(root, n)
+                if p in seen or not os.path.isfile(p):
+                    continue
+                if has_gate(p):
                     out.append(p)
+                    seen.add(p)
     return out
 
 
@@ -2667,7 +2733,7 @@ async function act(name, label, el){
     document.getElementById("dur").textContent =
       label + " · 退出码 " + d.code + " · " + ((Date.now()-t0)/1000).toFixed(1) + "s";
   }catch(e){
-    logEl.textContent = String(e);
+    logEl.textContent = "面板服务没有响应（可能已经停止或窗口被关掉）。请重新双击「破甲面板.bat」，再刷新本页。\n\n原始错误：" + String(e);
   }
   all.forEach(b => b.disabled = false);
   refresh();
@@ -3126,7 +3192,7 @@ def build_parser():
     p.add_argument("cmd", nargs="?", default="status",
                    choices=["status", "check", "doctor", "apply", "revert", "cloudmem",
                             "guard-install", "guard-remove", "menu", "onekey", "panel", "persona"])
-    p.add_argument("-i", "--install-dir", default="", help="WorkBuddy 安装根（有 WorkBuddy.exe 的那层）")
+    p.add_argument("-i", "--install-dir", default="", help="WorkBuddy 安装根（有 WorkBuddy.exe 的那层，或 versions\\<版本>）")
     p.add_argument("-d", "--data-dir", default="", help="数据目录（有 memory/ 或 cache/ 的那层）")
     p.add_argument("-p", "--persona", default="", help="人格文件")
     p.add_argument("--dry-run", action="store_true", help="演练，不写盘")
@@ -3191,9 +3257,9 @@ def main(argv=None):
         return 2
 
     if args.cmd not in ("doctor", "panel", "persona"):
-        if args.install_dir and not is_install(args.install_dir):
+        if args.install_dir and not _resolve_install_root(args.install_dir):
             say("指定的安装目录不对：%s" % args.install_dir, "err")
-            say("这一层里要有 resources\\app.asar.unpacked（也就是 WorkBuddy.exe 所在层）", "dot")
+            say("这一层（或下面的 versions\\<版本>）要有 resources\\app.asar.unpacked", "dot")
             return 1
         if args.data_dir and not looks_like_data(args.data_dir):
             say("指定的数据目录不对：%s" % args.data_dir, "err")
@@ -3205,7 +3271,7 @@ def main(argv=None):
     if args.save_path and (install or data):
         m = load_manual()
         if install:
-            m["install"] = install
+            m["install"] = install_root_of(install)
         if data:
             m["data"] = data
         try:

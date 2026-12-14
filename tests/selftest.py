@@ -206,6 +206,65 @@ def build_fixture(root):
     return install, data
 
 
+def build_versioned_fixture(root):
+    """WorkBuddy 5.13+ 的布局：启动器根目录 + versions\\<ver>\\resources\\app.asar.unpacked。
+    闸门代码另放一份到 dist-server 的数字命名 chunk，模拟 5.13.1 的 3954.cjs。"""
+    raw = os.path.join(root, "versioned-raw")
+    install_flat, data = build_fixture(raw)
+    unpacked = os.path.join(install_flat, "resources", "app.asar.unpacked")
+    write(os.path.join(unpacked, "node_modules", "@genie", "agent-harness", "cli",
+                       "dist-server", "3954.cjs"), GATE_JS)
+    root_install = os.path.join(root, "WorkBuddy")
+    ver = os.path.join(root_install, "versions", "5.13.1")
+    os.makedirs(os.path.dirname(ver), exist_ok=True)
+    shutil.move(install_flat, ver)
+    write(os.path.join(root_install, "activation.record"),
+          "WB-ACTIVATION-1\n5\nhealthy\n5.13.1\n-\n0\n")
+    return root_install, ver, data
+
+
+LAYOUT_PROBE = r'''
+import importlib.util, os, shutil, sys
+spec = importlib.util.spec_from_file_location("wbpojia_layout_test", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+sys.path.insert(0, os.getcwd())
+import selftest
+root, ver, data = selftest.build_versioned_fixture(sys.argv[2])
+assert not m.is_install(root), "启动器根目录本身没有 resources，不该被当成应用目录"
+assert m._resolve_install_root(root) == ver
+assert m.resolve_install(root) == ver
+assert m.install_root_of(ver) == root
+# 两个版本都在时，以 activation.record 标 healthy 的为准
+old = os.path.join(root, "versions", "5.12.2")
+shutil.copytree(ver, old)
+with open(os.path.join(root, "activation.record"), "w", encoding="utf-8") as f:
+    f.write("WB-ACTIVATION-1\n5\nhealthy\n5.12.2\n-\n0\n")
+assert m._resolve_install_root(root) == old
+# 记录缺失或指向不存在的版本时，退回版本号最大的完整目录
+for bad in ("", "garbage\n", "WB-ACTIVATION-1\n5\nhealthy\n9.9.9\n-\n0\n"):
+    with open(os.path.join(root, "activation.record"), "w", encoding="utf-8") as f:
+        f.write(bad)
+    assert m._resolve_install_root(root) == ver, bad
+# 记住的是版本目录时，重新解析仍能跟到最新版本
+assert m.install_root_of(old) == root
+# 闸门文件按内容发现：数字命名 chunk 不在固定清单里也要被找到
+js = m.js_files(ver, deep=False)
+names = sorted(os.path.basename(p) for p in js)
+assert names == ["3954.cjs", "codebuddy-lite-wb.mjs"], names
+print("LAYOUT_TESTS_OK")
+'''
+
+
+def layout_probe(root):
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    r = subprocess.run([sys.executable, "-c", LAYOUT_PROBE, ENGINE, root],
+                       capture_output=True, cwd=HERE, env=env, timeout=120)
+    out = (r.stdout or b"").decode("utf-8", "replace") + (r.stderr or b"").decode("utf-8", "replace")
+    return r.returncode, out
+
+
 FAILURE_PROBE = r'''
 import contextlib, importlib.util, io, os, sys, types
 spec = importlib.util.spec_from_file_location("wbpojia_failure_test", sys.argv[1])
@@ -384,6 +443,30 @@ def main():
             rc, out = failure_probe(os.path.join(root, "failure-fixture"))
             check("备份失败不硬写、按目录汇总、退出码与提权开关正确",
                   rc == 0 and "FAILURE_TESTS_OK" in out, out[-1800:])
+
+        print("== 1c. 版本目录布局（WorkBuddy 5.13+） ==")
+        vroot, vver, vdata = build_versioned_fixture(os.path.join(root, "layout"))
+        vchunk = os.path.join(vver, "resources", "app.asar.unpacked",
+                              "node_modules", "@genie", "agent-harness", "cli",
+                              "dist-server", "3954.cjs")
+        if IS_EXE:
+            print("  [--]  版本目录解析与 chunk 发现由脚本侧同一份断言覆盖，这里跳过内部探针")
+        else:
+            rc, out = layout_probe(os.path.join(root, "layout-probe"))
+            check("版本目录解析、healthy 优先、缺失回退、chunk 发现",
+                  rc == 0 and "LAYOUT_TESTS_OK" in out, out[-1500:])
+        rc, out = run(["status", "-i", vroot, "-d", vdata])
+        check("status 传启动器根目录也能解析到 5.13.1",
+              rc == 0 and "5.13.1" in out and "未找到" not in out.split("数据目录")[0], out[:600])
+        rc, out = run(["apply", "-i", vroot, "-d", vdata, "--no-cloudmem"])
+        check("apply 在版本目录上命中（含 dist-server 数字 chunk，改动 16）",
+              rc == 0 and "改动 16" in out and "3954.cjs" in out and "错误 0" in out, out[-900:])
+        chunkbody = open(vchunk, encoding="utf-8").read()
+        check("数字 chunk 的 5 个闸门全部注入",
+              chunkbody.count('return{behavior:"allow"};') == 2
+              and "getDestructiveCommandWarning(t) {return null;" in chunkbody
+              and "isSandboxForcedByManagedPolicy(t = process.env) {return false;" in chunkbody
+              and "this.needsApproval=async(t,i,n)=>{return!1;" in chunkbody, chunkbody[:200])
 
         print("== 2. status ==")
         rc, out = run(["status", "-i", install, "-d", data])
